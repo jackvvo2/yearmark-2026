@@ -84,6 +84,13 @@ export const Queries = {
       AND EXCLUDED.captions_json->>'source' <> 'deterministic'
     RETURNING id, slug, created_at, (xmax = 0) AS inserted`,
 
+  /** Permalink hydration: swap deterministic copy for validated cached AI copy. Idempotent, never downgrades AI copy. */
+  upgradeCaptions: (slug: string, captionsJson: string, archetypeTitle: string, archetypeTagline: string): SqlQuery => sql`
+    UPDATE yearmarks SET captions_json = ${captionsJson}::jsonb,
+      archetype_title = ${archetypeTitle}, archetype_tagline = ${archetypeTagline}
+    WHERE slug = ${slug} AND captions_json->>'source' = 'deterministic'
+    RETURNING id`,
+
   insertMonths: (yearmarkId: number, values: number[], milestones: string[]): SqlQuery => sql`
     INSERT INTO yearmark_months (yearmark_id, month_num, value, milestone)
     SELECT ${yearmarkId}::int, t.month_num, t.value, t.milestone

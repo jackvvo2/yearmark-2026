@@ -11,7 +11,7 @@ import { MemStore, PgStore, seededMemStore, type Store } from "../src/server/sto
 import { buildSeedRecords, seedSql } from "../src/server/seed.ts";
 import { handleAnalyze, handleArchive, handleHealth, handleNarrate, handlePublish, handleStory, PUBLISH_LIMIT_PER_MIN } from "../src/server/handlers.ts";
 import { AI_LIMIT_PER_MIN, cacheKey, minuteWindow, type ChatFn } from "../src/server/ai.ts";
-import { buildFacts, NARRATE_SYSTEM } from "../src/lib/narrative.ts";
+import { buildFacts, deterministicNarrative, NARRATE_SYSTEM } from "../src/lib/narrative.ts";
 import { computeStats } from "../src/lib/stats.ts";
 import { presetStory } from "../src/lib/presets.ts";
 import { MIGRATIONS } from "../src/lib/migrations.ts";
@@ -366,7 +366,7 @@ describe("GET /api/archive + /api/health", () => {
 
 describe("store contract", () => {
   it("both stores implement every method", async () => {
-    const methods: (keyof Store)[] = ["lagDraft", "standing", "seasonality", "counts", "archive", "findStory", "publish", "cacheGet", "cachePut", "rateHit"];
+    const methods: (keyof Store)[] = ["lagDraft", "standing", "seasonality", "counts", "archive", "findStory", "publish", "upgradeCaptions", "cacheGet", "cachePut", "rateHit"];
     for (const s of [pgStore(), new MemStore()] as Store[]) for (const m of methods) expect(typeof s[m]).toBe("function");
   });
   it("MemStore AI cache round-trips and counts hits", async () => {
@@ -375,5 +375,84 @@ describe("store contract", () => {
     await m.cachePut("k", "gpt-5.4-nano", { a: 1 }, 12);
     expect(await m.cacheGet("k")).toEqual({ response: { a: 1 }, model: "gpt-5.4-nano", latencyMs: 12 });
     expect(m.data.cache.get("k")?.hits).toBe(1);
+  });
+});
+
+/** Grounded AI copy for a preset, built from its own deterministic captions so the number validator accepts it. */
+function presetAi(presetId: "indie-maker" | "bookstore" | "runner", tag: string): ChatFn {
+  const story = presetStory(presetId);
+  const stats = computeStats(story.months);
+  const det = deterministicNarrative(story, stats, { percentRank: 0, percentile: 0, streakRank: 1, poolSize: 1, finishPercentile: 0 });
+  return async () => ({
+    text: JSON.stringify({ headline: det.headline, captions: [det.captions[0], det.captions[1], det.captions[2], det.captions[4]], archetypeTitle: "The " + tag, archetypeTagline: "Written by the gateway, cached for judges." }),
+    model: "gpt-5.4-nano", latencyMs: 2007,
+  });
+}
+
+describe("cache-hit latency (polish 3)", () => {
+  it("a cache hit reports its own fast lookup time next to the original generation time", async () => {
+    enableFakeGateway();
+    const story = custom("Latency Larry", [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    const stats = computeStats(story.months);
+    const chat: ChatFn = async () => ({ text: JSON.stringify({ headline: "Larry's climb", captions: ["Larry logged " + stats.total + " wins across 12 active months.", "December peaked at 13 wins; Q4 led.", "A 12-month streak; every month grew by 1.", "Steady growth fits the shape."], archetypeTitle: "The Climber", archetypeTagline: "Up every single month." }), model: "gpt-5.4-nano", latencyMs: 2007 });
+    const fresh = await (await handleNarrate(post("/api/narrate", { story }), "21.0.0.1", { store: pgStore(), chat })).json();
+    expect(fresh.hood.ai).toMatchObject({ outcome: "fresh", latencyMs: 2007, originalLatencyMs: 2007, cacheLatencyMs: null });
+    const hit = await (await handleNarrate(post("/api/narrate", { story }), "21.0.0.1", { store: pgStore(), chat })).json();
+    expect(hit.hood.ai).toMatchObject({ outcome: "cache-hit", originalLatencyMs: 2007 });
+    expect(typeof hit.hood.ai.cacheLatencyMs).toBe("number");
+    expect(hit.hood.ai.cacheLatencyMs).toBeGreaterThanOrEqual(0);
+    expect(hit.hood.ai.cacheLatencyMs).toBeLessThan(2007);
+  });
+});
+
+describe("permalink AI-cache hydration (polish 1)", () => {
+  it("serves deterministic copy on /s/<seed> until ai_cache has validated copy, never calling the gateway", async () => {
+    const before = (await (await handleStory(get("/api/story?slug=cedar-page-2026"), { store: pgStore() })).json()) as StoryPayload;
+    expect(before.narrative.source).toBe("deterministic");
+    expect(before.hood.ai?.detail).toMatch(/deterministic copy/);
+  });
+  it("hydrates seeded permalinks from ai_cache, upgrades the Postgres row once, and stays idempotent", async () => {
+    enableFakeGateway();
+    const out = [] as StoryPayload[];
+    for (const [preset, slug, tag] of [["indie-maker", "mina-2026", "Maker"], ["bookstore", "cedar-page-2026", "Bookseller"], ["runner", "devon-miles-2026", "Pacer"]] as const) {
+      enableFakeGateway();
+      const n = await (await handleNarrate(post("/api/narrate", { presetId: preset }), "22.0.0." + tag.length, { store: pgStore(), chat: presetAi(preset, tag) })).json();
+      expect(n.narrative.source).toBe("ai-gateway");
+      delete process.env.OPENAI_API_KEY; // GET must hydrate from the cache alone
+      const p = (await (await handleStory(get("/api/story?slug=" + slug), { store: pgStore() })).json()) as StoryPayload;
+      out.push(p);
+      expect(p.narrative).toMatchObject({ source: "ai-cache", validated: true, archetypeTitle: "The " + tag });
+      expect(p.narrative.captions).toHaveLength(5);
+      expect(p.narrative.captions[3]).toMatch(/stories in the 2026 archive/);
+      expect(p.hood.ai).toMatchObject({ outcome: "cache-hit", detail: "Hydrated from ai_cache · numbers validated ✓", originalLatencyMs: 2007 });
+      expect(typeof p.hood.ai?.cacheLatencyMs).toBe("number");
+      expect(p.hood.queries.map((q) => q.label)).toContain("Hydrate permalink with cached AI copy · UPDATE yearmarks");
+      const row = (await pg.query<{ s: string; t: string }>("SELECT captions_json->>'source' s, archetype_title t FROM yearmarks WHERE slug = $1", [slug])).rows[0];
+      expect(row).toEqual({ s: "ai-cache", t: "The " + tag });
+      enableFakeGateway();
+      const again = (await (await handleStory(get("/api/story?slug=" + slug), { store: pgStore() })).json()) as StoryPayload;
+      delete process.env.OPENAI_API_KEY;
+      expect(again.narrative).toMatchObject({ source: "ai-cache", validated: true, archetypeTitle: "The " + tag });
+      expect(again.hood.queries.map((q) => q.label)).not.toContain("Hydrate permalink with cached AI copy · UPDATE yearmarks");
+    }
+    expect(out).toHaveLength(3);
+  });
+  it("the local-preview store hydrates the same way", async () => {
+    enableFakeGateway();
+    const mem = await seededMemStore(await buildSeedRecords());
+    await handleNarrate(post("/api/narrate", { presetId: "runner" }), "23.0.0.1", { store: mem.session(), chat: presetAi("runner", "Pacer") });
+    const p = (await (await handleStory(get("/api/story?slug=devon-miles-2026"), { store: mem.session() })).json()) as StoryPayload;
+    expect(p.narrative).toMatchObject({ source: "ai-cache", validated: true, archetypeTitle: "The Pacer" });
+    expect(p.hood.ai?.outcome).toBe("cache-hit");
+    const cold = (await (await handleStory(get("/api/story?slug=mina-2026"), { store: mem.session() })).json()) as StoryPayload;
+    expect(cold.narrative.source).toBe("deterministic");
+  });
+  it("never hydrates from a cache row that fails the number validator", async () => {
+    const mem = await seededMemStore(await buildSeedRecords());
+    const story = presetStory("bookstore");
+    const facts = buildFacts(story, computeStats(story.months));
+    await mem.cachePut(await cacheKey(NARRATE_SYSTEM, facts), "gpt-5.4-nano", { headline: "Invented 9000% growth", captions: ["a b c d e f g h", "a b c d e f g h", "a b c d e f g h", "a b c d e f g h"], archetypeTitle: "The Liar", archetypeTagline: "Not grounded in anything." }, 5);
+    const p = (await (await handleStory(get("/api/story?slug=cedar-page-2026"), { store: mem.session() })).json()) as StoryPayload;
+    expect(p.narrative.source).toBe("deterministic");
   });
 });

@@ -6,6 +6,8 @@ import { archetypeFor, computeStats, isValidSlug, lagDeltas, longestStreak, make
 import { collectNumbers, extractNumbers, isGrounded, validateNarrativeNumbers } from "../src/lib/validate.ts";
 import { buildFacts, deterministicNarrative, standingCaption, validateAiNarrative } from "../src/lib/narrative.ts";
 import type { MonthEntry, Standing } from "../src/lib/types.ts";
+import { formatMs, latencyLabel } from "../src/lib/latency.ts";
+import { readFileSync } from "node:fs";
 
 const months = (vals: number[]): MonthEntry[] => vals.map((value) => ({ value, milestone: "" }));
 const STAND: Standing = { percentRank: 0.5, percentile: 50, streakRank: 2, poolSize: 4, finishPercentile: 75 };
@@ -258,5 +260,29 @@ describe("deterministic narrative", () => {
     const s = presetStory("runner");
     expect(standingCaption(s, { ...STAND, poolSize: 1 })).toMatch(/first story/);
     expect(standingCaption(s, STAND)).toContain("out-totaled 50% of the 4 stories in the 2026 archive, finished stronger than 75%");
+  });
+});
+
+describe("cache-hit latency label", () => {
+  it("formats sub-millisecond, single-digit and larger values", () => {
+    expect([formatMs(0.4), formatMs(3.26), formatMs(8), formatMs(114.6), formatMs(2007)]).toEqual(["<1", "3.3", "8", "115", "2007"]);
+  });
+  it("shows cached vs original on a hit, one number on a fresh call, nothing on fallback", () => {
+    const base = { latencyMs: 2007, cacheLatencyMs: null, originalLatencyMs: null } as const;
+    expect(latencyLabel({ ...base, outcome: "cache-hit", cacheLatencyMs: 8, originalLatencyMs: 2007 })).toBe("cached 8 ms · originally 2007 ms");
+    expect(latencyLabel({ ...base, outcome: "cache-hit", cacheLatencyMs: 0.3, originalLatencyMs: 2007 })).toBe("cached <1 ms · originally 2007 ms");
+    expect(latencyLabel({ ...base, outcome: "cache-hit", cacheLatencyMs: null, originalLatencyMs: null })).toBe("originally 2007 ms");
+    expect(latencyLabel({ ...base, outcome: "fresh" })).toBe("2007 ms");
+    expect(latencyLabel({ ...base, outcome: "fallback" })).toBe("");
+  });
+});
+
+describe("Netlify badge clearance", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  it("reserves >= 96px above the bottom-right 192x64 badge for the deck nav, sticky hood and page", () => {
+    expect(css).toMatch(/--badge-clear: 96px/);
+    expect(css).toMatch(/\.deck-nav \{[^}]*position: sticky; bottom: var\(--badge-clear\)/);
+    expect(css).toMatch(/\.side-col \{[^}]*max-height: calc\(100vh - 16px - var\(--badge-clear\)\)/);
+    expect(css).toMatch(/\.shell \{[^}]*padding: 22px 24px calc\(var\(--badge-clear\) \+ 32px\)/);
   });
 });

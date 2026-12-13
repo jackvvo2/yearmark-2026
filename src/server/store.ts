@@ -33,6 +33,8 @@ export interface Store {
   archive(limit: number): Promise<{ items: ArchiveItem[]; total: number }>;
   findStory(slug: string): Promise<StoredStory | null>;
   publish(rec: PublishRecord): Promise<PublishResult>;
+  /** Replace a stored deterministic narrative with validated AI copy. Returns false when nothing was upgraded. */
+  upgradeCaptions(slug: string, captions: StoredCaptions, archetypeTitle: string, archetypeTagline: string): Promise<boolean>;
   cacheGet(key: string): Promise<{ response: unknown; model: string; latencyMs: number | null } | null>;
   cachePut(key: string, model: string, response: unknown, latencyMs: number | null): Promise<void>;
   rateHit(ipHash: string, windowKey: string): Promise<number>;
@@ -114,6 +116,11 @@ export class PgStore implements Store {
       }
     }
     throw new Error("could not allocate a unique slug");
+  }
+
+  async upgradeCaptions(slug: string, captions: StoredCaptions, archetypeTitle: string, archetypeTagline: string) {
+    const rows = await this.q.run("Hydrate permalink with cached AI copy · UPDATE yearmarks", Queries.upgradeCaptions(slug, JSON.stringify(captions), archetypeTitle, archetypeTagline));
+    return rows.length > 0;
   }
 
   async cacheGet(key: string) {
@@ -227,6 +234,14 @@ export class MemStore implements Store {
     this.log("Publish story · INSERT … ON CONFLICT (content_hash)", q, [row]);
     this.log("Save 12 months · bulk unnest()", Queries.insertMonths(row.id, rec.values, rec.milestones), []);
     return { slug, created: true, publishedAt: row.createdAt };
+  }
+
+  async upgradeCaptions(slug: string, captions: StoredCaptions, archetypeTitle: string, archetypeTagline: string) {
+    const row = this.data.rows.find((r) => r.slug === slug);
+    const ok = Boolean(row) && (JSON.parse(row!.captionsJson) as StoredCaptions).source === "deterministic";
+    if (ok && row) Object.assign(row, { captionsJson: JSON.stringify(captions), archetypeTitle, archetypeTagline });
+    this.log("Hydrate permalink with cached AI copy · UPDATE yearmarks", Queries.upgradeCaptions(slug, JSON.stringify(captions), archetypeTitle, archetypeTagline), ok ? [row] : []);
+    return ok;
   }
 
   async cacheGet(key: string) {

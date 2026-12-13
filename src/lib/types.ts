@@ -60,7 +60,12 @@ export interface AiStatus {
   injected: boolean;
   outcome: "fresh" | "cache-hit" | "fallback";
   detail: string;
+  /** Gateway generation time of the copy (the original call, also on a cache hit). */
   latencyMs: number | null;
+  /** Cache hit only: how long this request's ai_cache lookup took. */
+  cacheLatencyMs?: number | null;
+  /** Cache hit only: how long the original gateway call took. */
+  originalLatencyMs?: number | null;
 }
 
 export interface Hood {

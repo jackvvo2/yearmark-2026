@@ -54,6 +54,23 @@ export interface AiResult<T> { ok: boolean; value?: T; status: AiStatus }
 
 export const cacheKey = (system: string, input: unknown) => sha256("narrate:v1:" + MODEL + ":" + system + ":" + JSON.stringify(input));
 
+/** Read-only ai_cache lookup (no gateway call). Returns the validated value + the measured lookup time, or null. */
+export async function cacheLookup<T>(opts: {
+  store: Store; system: string; input: unknown;
+  validate: (raw: unknown) => { ok: true; value: T } | { ok: false; reason: string };
+}): Promise<AiResult<T> | null> {
+  try {
+    const key = await cacheKey(opts.system, opts.input);
+    const t0 = performance.now();
+    const hit = await opts.store.cacheGet(key);
+    const cacheLatencyMs = Math.round((performance.now() - t0) * 10) / 10;
+    if (!hit) return null;
+    const v = opts.validate(hit.response);
+    if (!v.ok) return null;
+    return { ok: true, value: v.value, status: { model: hit.model, injected: true, outcome: "cache-hit", detail: "Served from ai_cache · numbers validated ✓", latencyMs: hit.latencyMs, cacheLatencyMs, originalLatencyMs: hit.latencyMs } };
+  } catch { return null; /* cache is best-effort */ }
+}
+
 /** sha256 cache in Postgres first, the AI Gateway only on a miss (rate-limited), validated output stored back. */
 export async function cachedAi<T>(opts: {
   store: Store; ip: string; system: string; input: unknown; chat?: ChatFn;
@@ -62,13 +79,8 @@ export async function cachedAi<T>(opts: {
   const gw = gatewayStatus();
   const fallback = (detail: string, latencyMs: number | null = null): AiResult<T> => ({ ok: false, status: { model: MODEL, injected: gw.injected, outcome: "fallback", detail, latencyMs } });
   const key = await cacheKey(opts.system, opts.input);
-  try {
-    const hit = await opts.store.cacheGet(key);
-    if (hit) {
-      const v = opts.validate(hit.response);
-      if (v.ok) return { ok: true, value: v.value, status: { model: hit.model, injected: true, outcome: "cache-hit", detail: "Served from ai_cache · numbers validated ✓", latencyMs: hit.latencyMs } };
-    }
-  } catch { /* cache is best-effort */ }
+  const cached = await cacheLookup<T>(opts);
+  if (cached) return cached;
   if (!gw.canCall) return fallback("Deterministic copy — AI Gateway credentials are injected after the first Netlify deploy");
   if (!(await allow(opts.store, opts.ip, "ai", AI_LIMIT_PER_MIN))) return fallback("Deterministic copy — AI limit of " + AI_LIMIT_PER_MIN + " stories per minute reached");
   try {
@@ -78,7 +90,7 @@ export async function cachedAi<T>(opts: {
     const v = opts.validate(parsed);
     if (!v.ok) return fallback("Deterministic copy — AI draft rejected (" + v.reason + ")", r.latencyMs);
     await opts.store.cachePut(key, r.model, parsed, r.latencyMs).catch(() => undefined);
-    return { ok: true, value: v.value, status: { model: r.model, injected: true, outcome: "fresh", detail: "Fresh AI Gateway call · numbers validated ✓", latencyMs: r.latencyMs } };
+    return { ok: true, value: v.value, status: { model: r.model, injected: true, outcome: "fresh", detail: "Fresh AI Gateway call · numbers validated ✓", latencyMs: r.latencyMs, originalLatencyMs: r.latencyMs, cacheLatencyMs: null } };
   } catch (e) {
     return fallback("Deterministic copy — AI Gateway error: " + String((e as Error)?.message ?? e).slice(0, 120));
   }

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Hood, QueryLog } from "../lib/types.ts";
+import { latencyLabel } from "../lib/latency.ts";
 
 interface Group { label: string; sql: string; count: number; rows: number; ms: number; error?: string }
 
@@ -44,7 +45,8 @@ export function UnderTheHood({ hood, queries, busy }: { hood: Hood | null; queri
             {ai && <span className={"pill " + (ai.outcome === "fallback" ? "pill-ivory" : "pill-gold")}>{ai.outcome === "fresh" ? "fresh call" : ai.outcome === "cache-hit" ? "cache hit" : "deterministic copy"}</span>}
             {ai && ai.outcome !== "fallback" && <span className="pill pill-ok">validated ✓</span>}
           </div>
-          <p>{ai ? ai.detail + (ai.latencyMs !== null && ai.outcome !== "fallback" ? " · " + ai.latencyMs + " ms" : "") : "Captions are requested after the cards load."}</p>
+          <p>{ai ? ai.detail : "Captions are requested after the cards load."}</p>
+          {ai && latencyLabel(ai) && <p className="ai-latency mono" data-testid="ai-latency">{latencyLabel(ai)}</p>}
           <p className="muted">Zero API keys in this repo · sha256 cache in ai_cache · invented-number validator.</p>
         </div>
 
