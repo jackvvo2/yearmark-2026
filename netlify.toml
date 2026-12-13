@@ -1,0 +1,30 @@
+# Yearmark 2026 — Netlify config.
+# No AI provider keys here on purpose: Netlify AI Gateway injects OPENAI_API_KEY /
+# OPENAI_BASE_URL into functions automatically after the first production deploy.
+# Netlify Database applies netlify/database/migrations/*.sql on every deploy.
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+# Permanent story permalinks: /s/<slug> loads the SPA, which reloads the story from Postgres.
+[[redirects]]
+  from = "/s/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    X-Frame-Options = "DENY"
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
