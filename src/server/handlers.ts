@@ -2,14 +2,14 @@ import type { Hood, Narrative, StoryInput, StoryPayload } from "../lib/types.ts"
 import { MIGRATIONS } from "../lib/migrations.ts";
 import { getPreset, presetStory } from "../lib/presets.ts";
 import { normalizeStoryInput } from "../lib/parse.ts";
-import { computeStats, finishShare, isValidSlug, makeSlug, storyIsPresetUnmodified, turningPoint } from "../lib/stats.ts";
+import { computeStats, finishShare, isValidSlug, makeSlug, steadyShare, storyIsPresetUnmodified, strongestQuarters, turningPoint } from "../lib/stats.ts";
 import type { AiNarrative } from "../lib/narrative.ts";
 import { buildFacts, deterministicNarrative, NARRATE_SYSTEM, standingCaption, validateAiNarrative } from "../lib/narrative.ts";
 import type { PresetId, LagPoint, AiStatus } from "../lib/types.ts";
 import { json, readJson } from "./http.ts";
 import { allow, cachedAi, cacheLookup, gatewayStatus, MODEL, type ChatFn } from "./ai.ts";
 import { contentHash } from "./hash.ts";
-import { toPublishRecord, type StoredCaptions } from "./records.ts";
+import { CAPTIONS_V, captionsNeedUpgrade, toPublishRecord, type StoredCaptions } from "./records.ts";
 import type { Store } from "./store.ts";
 import { getStore } from "./runtime.ts";
 
@@ -48,7 +48,7 @@ async function analyzeCore(store: Store, story: StoryInput, slug: string | null,
   const tp = turningPoint(lag); // Postgres LAG() is the source of truth for the turning point
   stats.turningPointMonth = tp?.month ?? null;
   stats.turningPointDelta = tp?.delta ?? null;
-  const standing = await store.standing(stats.total, stats.longestStreak, finishShare(story.months.map((m) => m.value)), excludeFor(story, slug));
+  const standing = await store.standing(steadyShare(story.months.map((m) => m.value)), stats.longestStreak, finishShare(story.months.map((m) => m.value)), excludeFor(story, slug));
   return { stats, lag, standing };
 }
 
@@ -72,17 +72,19 @@ async function narrate(store: Store, story: StoryInput, core: Awaited<ReturnType
 }
 
 /**
- * Permalink hydration: a stored story that still carries deterministic copy (e.g. the seeded community
- * stories) is upgraded from ai_cache when validated AI copy for the same facts exists. Read-only toward the
- * gateway (never spends a call on GET); the Postgres row is upgraded once so later loads are plain reads.
+ * Permalink hydration: a stored story that carries deterministic copy (e.g. the seeded community stories) or AI copy
+ * from before the current contract (captions v below CAPTIONS_V) is upgraded from ai_cache when validated AI copy for the same
+ * facts exists. Current stored AI copy is kept as is, but the ai_cache lookup still runs so the permalink shows the same
+ * cache-hit latency proof as the main app. Read-only toward the gateway (never spends a call on GET); the Postgres row
+ * is upgraded once so later loads are plain reads.
  */
-async function hydrateFromCache(store: Store, stored: NonNullable<Awaited<ReturnType<Store["findStory"]>>>, core: Awaited<ReturnType<typeof analyzeCore>>): Promise<{ narrative: Narrative; ai: AiStatus } | null> {
-  if (stored.captions.source !== "deterministic") return null;
+async function hydrateFromCache(store: Store, stored: NonNullable<Awaited<ReturnType<Store["findStory"]>>>, core: Awaited<ReturnType<typeof analyzeCore>>): Promise<{ narrative: Narrative | null; ai: AiStatus } | null> {
   const facts = buildFacts(stored.story, core.stats);
   const r = await cacheLookup({ store, system: NARRATE_SYSTEM, input: facts, validate: (raw) => validateAiNarrative(raw, facts) });
   if (!r || !r.ok || !r.value) return null;
+  if (!captionsNeedUpgrade(stored.captions)) return { narrative: null, ai: { ...r.status, detail: "Stored AI copy · re-verified against ai_cache · numbers validated ✓" } };
   const narrative = aiNarrative(stored.story, core.standing, r.value, r.status);
-  const caps: StoredCaptions = { headline: narrative.headline, captions: narrative.captions, source: narrative.source, model: narrative.model, validated: true };
+  const caps: StoredCaptions = { headline: narrative.headline, captions: narrative.captions, source: narrative.source, model: narrative.model, validated: true, v: CAPTIONS_V };
   await store.upgradeCaptions(stored.slug, caps, narrative.archetypeTitle, narrative.archetypeTagline).catch(() => false);
   return { narrative, ai: { ...r.status, detail: "Hydrated from ai_cache · numbers validated ✓" } };
 }
@@ -159,10 +161,14 @@ export async function handleStory(req: Request, deps: Deps = {}): Promise<Respon
     if (!stored) return json({ error: "story not found" }, 404);
     const core = await analyzeCore(store, stored.story, slug, stored.lag);
     const hydrated = await hydrateFromCache(store, stored, core);
+    // Stale copy that predates tie handling would still name one "strongest" quarter: serve live tie-aware deterministic copy instead.
+    const staleTie = !hydrated?.narrative && captionsNeedUpgrade(stored.captions) && strongestQuarters(core.stats.quarters).length > 1;
+    const narrative = hydrated?.narrative ?? (staleTie ? deterministicNarrative(stored.story, core.stats, core.standing) : storedNarrative(stored, core.standing, stored.story));
+    const deterministicCopy = narrative.source === "deterministic";
     const payload: StoryPayload = {
-      story: stored.story, ...core, seasonality: await store.seasonality(), narrative: hydrated?.narrative ?? storedNarrative(stored, core.standing, stored.story),
+      story: stored.story, ...core, seasonality: await store.seasonality(), narrative,
       slug, publishedAt: stored.createdAt,
-      hood: await hood(store, hydrated?.ai ?? { model: stored.captions.model ?? MODEL, injected: gatewayStatus().injected, outcome: stored.captions.source === "deterministic" ? "fallback" : "cache-hit", detail: stored.captions.source === "deterministic" ? "Published with deterministic copy (numbers from Postgres)" : "Published AI copy, stored in Postgres · numbers validated ✓", latencyMs: null }),
+      hood: await hood(store, hydrated?.ai ?? { model: stored.captions.model ?? MODEL, injected: gatewayStatus().injected, outcome: deterministicCopy ? "fallback" : "cache-hit", detail: deterministicCopy ? "Published with deterministic copy (numbers from Postgres)" : "Published AI copy, stored in Postgres · numbers validated ✓", latencyMs: null }),
     };
     return json(payload);
   } catch (e) { return fail(e); }

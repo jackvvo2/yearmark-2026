@@ -3,6 +3,7 @@
  * local-preview store evaluates the same contract in memory and logs the same text.
  */
 import { sql, type SqlQuery } from "./sql.ts";
+import { CAPTIONS_V } from "./records.ts";
 
 export const MONTH_NUMS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
 
@@ -21,25 +22,28 @@ export const Queries = {
       value - LAG(value) OVER (PARTITION BY yearmark_id ORDER BY month_num) AS delta
     FROM yearmark_months WHERE yearmark_id = ${yearmarkId} ORDER BY month_num`,
 
-  standing: (total: number, streak: number, finish: number, excludeSlug: string): SqlQuery => sql`
+  standing: (steady: number, streak: number, finish: number, excludeSlug: string): SqlQuery => sql`
     WITH h2 AS (
       SELECT yearmark_id, SUM(value) FILTER (WHERE month_num > 6) AS h2_value
       FROM yearmark_months GROUP BY yearmark_id
     ), pool AS (
-      SELECT y.slug, y.total_value, y.longest_streak,
+      SELECT y.slug, y.longest_streak,
+        COALESCE(y.total_value / 12 / NULLIF(y.peak_value, 0), 0)::numeric AS steadiness,
         COALESCE(h2.h2_value / NULLIF(y.total_value, 0), 0) AS finish_share
       FROM yearmarks y LEFT JOIN h2 ON h2.yearmark_id = y.id
       WHERE y.year = 2026 AND y.slug <> ${excludeSlug}
-      UNION ALL SELECT '~this-story', ${total}::numeric, ${streak}::int, ${finish}::numeric
+      UNION ALL SELECT '~this-story', ${streak}::int, ${steady}::numeric, ${finish}::numeric
     ), ranked AS (
       SELECT slug,
-        PERCENT_RANK() OVER (ORDER BY total_value) AS pct_rank,
+        PERCENT_RANK() OVER (ORDER BY steadiness) AS steady_rank,
+        DENSE_RANK() OVER (ORDER BY steadiness DESC) AS steady_tier,
         DENSE_RANK() OVER (ORDER BY longest_streak DESC) AS streak_rank,
         PERCENT_RANK() OVER (ORDER BY finish_share) AS finish_rank,
+        DENSE_RANK() OVER (ORDER BY finish_share DESC) AS finish_tier,
         COUNT(*) OVER () AS pool_size
       FROM pool
     )
-    SELECT pct_rank, streak_rank, finish_rank, pool_size FROM ranked WHERE slug = '~this-story'`,
+    SELECT steady_rank, steady_tier, streak_rank, finish_rank, finish_tier, pool_size FROM ranked WHERE slug = '~this-story'`,
 
   seasonality: (): SqlQuery => sql`
     SELECT m.month_num,
@@ -84,11 +88,11 @@ export const Queries = {
       AND EXCLUDED.captions_json->>'source' <> 'deterministic'
     RETURNING id, slug, created_at, (xmax = 0) AS inserted`,
 
-  /** Permalink hydration: swap deterministic copy for validated cached AI copy. Idempotent, never downgrades AI copy. */
+  /** Permalink hydration: swap deterministic (or pre-v2 AI) copy for validated cached AI copy. Idempotent, never touches current AI copy. */
   upgradeCaptions: (slug: string, captionsJson: string, archetypeTitle: string, archetypeTagline: string): SqlQuery => sql`
     UPDATE yearmarks SET captions_json = ${captionsJson}::jsonb,
       archetype_title = ${archetypeTitle}, archetype_tagline = ${archetypeTagline}
-    WHERE slug = ${slug} AND captions_json->>'source' = 'deterministic'
+    WHERE slug = ${slug} AND (captions_json->>'source' = 'deterministic' OR COALESCE((captions_json->>'v')::int, 1) < ${CAPTIONS_V}::int)
     RETURNING id`,
 
   insertMonths: (yearmarkId: number, values: number[], milestones: string[]): SqlQuery => sql`

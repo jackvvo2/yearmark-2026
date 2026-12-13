@@ -29,8 +29,11 @@ export interface Stats {
 }
 
 export interface Standing {
-  percentRank: number; // 0..1 from Postgres PERCENT_RANK()
-  percentile: number; // percentRank * 100, rounded
+  steadiness: number; // 0..100, this story's average month as % of its peak month (unit-free)
+  steadinessPercentile: number; // PERCENT_RANK() by steadiness (unit-free), * 100
+  steadinessRank: number; // DENSE_RANK() by steadiness, 1 = steadiest
+  finishShare: number; // 0..100, share of the year earned Jul–Dec (unit-free)
+  finishRank: number; // DENSE_RANK() by second-half share, 1 = strongest finish
   streakRank: number; // DENSE_RANK() by longest streak (1 = longest)
   poolSize: number; // stories ranked, including this one
   finishPercentile: number; // PERCENT_RANK() by second-half share (unit-free), * 100

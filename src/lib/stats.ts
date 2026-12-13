@@ -53,6 +53,29 @@ export function finishShare(values: number[]): number {
   return total > 0 ? values.slice(6).reduce((a, b) => a + b, 0) / total : 0;
 }
 
+/** Average month as a share of the peak month (0..1). Unit-free, so releases, books and miles compare fairly. */
+export function steadyShare(values: number[]): number {
+  const total = values.reduce((a, b) => a + b, 0);
+  const peak = Math.max(0, ...values);
+  return peak > 0 ? total / values.length / peak : 0;
+}
+
+/** 1-based quarters that share the maximum total (all of them on a tie). Empty when nothing was earned. */
+export function strongestQuarters(quarters: readonly number[]): number[] {
+  const max = Math.max(...quarters);
+  if (!(max > 0)) return [];
+  return quarters.flatMap((q, i) => (Math.abs(q - max) < 1e-9 ? [i + 1] : []));
+}
+
+const joinQuarters = (qs: number[]) => (qs.length === 1 ? "Q" + qs[0] : qs.slice(0, -1).map((q) => "Q" + q).join(", ") + " and Q" + qs[qs.length - 1]);
+
+/** "Q2 was the strongest quarter" / "Q2 and Q4 tied as the strongest quarters" (honest on ties). */
+export function strongestQuarterNote(stats: Pick<Stats, "quarters">): string {
+  const qs = strongestQuarters(stats.quarters);
+  if (qs.length === 0) return "No quarter has led the year yet";
+  return qs.length === 1 ? "Q" + qs[0] + " was the strongest quarter" : joinQuarters(qs) + " tied as the strongest quarters";
+}
+
 /** Deterministic archetype from the shape of the year. */
 export function archetypeFor(stats: Stats): { title: string; tagline: string } {
   if (stats.total <= 0) return { title: "The Blank Page", tagline: "Every great year starts with month one." };

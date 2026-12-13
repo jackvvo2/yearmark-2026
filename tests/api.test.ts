@@ -12,7 +12,7 @@ import { buildSeedRecords, seedSql } from "../src/server/seed.ts";
 import { handleAnalyze, handleArchive, handleHealth, handleNarrate, handlePublish, handleStory, PUBLISH_LIMIT_PER_MIN } from "../src/server/handlers.ts";
 import { AI_LIMIT_PER_MIN, cacheKey, minuteWindow, type ChatFn } from "../src/server/ai.ts";
 import { buildFacts, deterministicNarrative, NARRATE_SYSTEM } from "../src/lib/narrative.ts";
-import { computeStats } from "../src/lib/stats.ts";
+import { computeStats, steadyShare } from "../src/lib/stats.ts";
 import { presetStory } from "../src/lib/presets.ts";
 import { MIGRATIONS } from "../src/lib/migrations.ts";
 import { contentHash, ipHash } from "../src/server/hash.ts";
@@ -92,16 +92,18 @@ describe("Postgres analytics (window functions)", () => {
   });
   it("PERCENT_RANK() + DENSE_RANK() across the archive", async () => {
     const s = pgStore();
-    const top = await s.standing(1_000_000, 12, 0.9, "");
-    expect(top).toEqual({ percentRank: 1, percentile: 100, streakRank: 1, poolSize: 4, finishPercentile: 100 });
-    const bottom = await s.standing(1, 3, 0.1, "");
-    expect(bottom).toEqual({ percentRank: 0, percentile: 0, streakRank: 2, poolSize: 4, finishPercentile: 0 });
-    expect(s.logs[0].sql).toContain("PERCENT_RANK() OVER (ORDER BY total_value)");
+    const top = await s.standing(1, 12, 0.9, "");
+    expect(top).toEqual({ steadiness: 100, steadinessPercentile: 100, steadinessRank: 1, finishShare: 90, finishPercentile: 100, finishRank: 1, streakRank: 1, poolSize: 4 });
+    const bottom = await s.standing(0.01, 3, 0.1, "");
+    expect(bottom).toEqual({ steadiness: 1, steadinessPercentile: 0, steadinessRank: 4, finishShare: 10, finishPercentile: 0, finishRank: 4, streakRank: 2, poolSize: 4 });
+    expect(s.logs[0].sql).toContain("PERCENT_RANK() OVER (ORDER BY steadiness)");
+    expect(s.logs[0].sql).not.toContain("ORDER BY total_value");
     expect(s.logs[0].sql).toContain("DENSE_RANK() OVER (ORDER BY longest_streak DESC)");
   });
   it("an untouched preset ranks as its seeded story (no double counting)", async () => {
-    const st = await pgStore().standing(20585, 12, 11790 / 20585, "cedar-page-2026");
-    expect(st).toMatchObject({ poolSize: 3, percentile: 100 });
+    const book = presetStory("bookstore");
+    const st = await pgStore().standing(steadyShare(book.months.map((m) => m.value)), 12, 11790 / 20585, "cedar-page-2026");
+    expect(st).toMatchObject({ poolSize: 3, steadiness: 58 });
   });
   it("finish-strength PERCENT_RANK() is unit-free (Jul–Dec share)", async () => {
     const runner = await pgStore().standing(1518, 12, 779 / 1518, "devon-miles-2026");
@@ -314,7 +316,7 @@ describe("POST /api/publish + GET /api/story", () => {
     const stats = computeStats(story.months);
     const { toPublishRecord } = await import("../src/server/records.ts");
     const { deterministicNarrative } = await import("../src/lib/narrative.ts");
-    const rec = toPublishRecord(story, stats, deterministicNarrative(story, stats, { percentRank: 0, percentile: 0, streakRank: 1, poolSize: 1, finishPercentile: 0 }), "mina-2026", await contentHash(story));
+    const rec = toPublishRecord(story, stats, deterministicNarrative(story, stats, { steadiness: 0, steadinessPercentile: 0, steadinessRank: 1, finishShare: 0, finishPercentile: 0, finishRank: 1, streakRank: 1, poolSize: 1 }), "mina-2026", await contentHash(story));
     const r = await s.publish(rec);
     expect(r.created).toBe(true);
     expect(r.slug).not.toBe("mina-2026");
@@ -382,7 +384,7 @@ describe("store contract", () => {
 function presetAi(presetId: "indie-maker" | "bookstore" | "runner", tag: string): ChatFn {
   const story = presetStory(presetId);
   const stats = computeStats(story.months);
-  const det = deterministicNarrative(story, stats, { percentRank: 0, percentile: 0, streakRank: 1, poolSize: 1, finishPercentile: 0 });
+  const det = deterministicNarrative(story, stats, { steadiness: 0, steadinessPercentile: 0, steadinessRank: 1, finishShare: 0, finishPercentile: 0, finishRank: 1, streakRank: 1, poolSize: 1 });
   return async () => ({
     text: JSON.stringify({ headline: det.headline, captions: [det.captions[0], det.captions[1], det.captions[2], det.captions[4]], archetypeTitle: "The " + tag, archetypeTagline: "Written by the gateway, cached for judges." }),
     model: "gpt-5.4-nano", latencyMs: 2007,
@@ -454,5 +456,76 @@ describe("permalink AI-cache hydration (polish 1)", () => {
     await mem.cachePut(await cacheKey(NARRATE_SYSTEM, facts), "gpt-5.4-nano", { headline: "Invented 9000% growth", captions: ["a b c d e f g h", "a b c d e f g h", "a b c d e f g h", "a b c d e f g h"], archetypeTitle: "The Liar", archetypeTagline: "Not grounded in anything." }, 5);
     const p = (await (await handleStory(get("/api/story?slug=cedar-page-2026"), { store: mem.session() })).json()) as StoryPayload;
     expect(p.narrative.source).toBe("deterministic");
+  });
+});
+
+describe("consensus fixes: unit-free standing + quarter ties + permalink proof line", () => {
+  const rowSql = (slug: string) => pg.query<{ s: string; v: string | null; cap: string }>("SELECT captions_json->>'source' s, captions_json->>'v' v, captions_json->'captions'->>1 cap FROM yearmarks WHERE slug = $1", [slug]);
+
+  it("Card 4 never ranks unlike units: every seeded story shows a real steadiness ring, not 0%", async () => {
+    for (const [preset, min] of [["indie-maker", 50], ["bookstore", 50], ["runner", 30]] as const) {
+      const p = (await (await handleAnalyze(post("/api/analyze", { presetId: preset }), "1.1.1.1", { store: pgStore() })).json()) as StoryPayload;
+      expect(p.standing.steadiness).toBeGreaterThanOrEqual(min);
+      expect(p.standing.steadiness).toBeLessThanOrEqual(100);
+      expect(p.narrative.captions[3]).not.toMatch(/out-totaled/);
+      expect(p.narrative.captions[3]).toContain("average month ran at " + p.standing.steadiness + "% of the peak month (steadiness #" + p.standing.steadinessRank + " of " + p.standing.poolSize + " stories");
+      expect(p.standing.finishShare).toBeGreaterThan(0);
+    }
+  });
+  it("Mina's Q2/Q4 tie is stated honestly in the deterministic caption", async () => {
+    const p = (await (await handleAnalyze(post("/api/analyze", { presetId: "indie-maker" }), "1.1.1.2", { store: pgStore() })).json()) as StoryPayload;
+    expect(p.stats.quarterShares[1]).toBe(p.stats.quarterShares[3]);
+    expect(p.narrative.captions[1]).toContain("Q2 and Q4 tied as the strongest quarters at 29.8% of the year each");
+    expect(p.narrative.captions[1]).not.toMatch(/Q2 carried/);
+  });
+  it("the AI narrator is told about the tie, and the cache key moved off the pre-tie facts", async () => {
+    const story = presetStory("indie-maker");
+    const facts = buildFacts(story, computeStats(story.months));
+    expect(facts).toMatchObject({ strongestQuarters: ["Q2", "Q4"], strongestQuartersTied: true });
+    expect(NARRATE_SYSTEM).toMatch(/tied/);
+    const { strongestQuarters: _a, strongestQuartersTied: _b, ...old } = facts;
+    expect(await cacheKey(NARRATE_SYSTEM, facts)).not.toBe(await cacheKey(NARRATE_SYSTEM, old));
+    const single = buildFacts(presetStory("bookstore"), computeStats(presetStory("bookstore").months));
+    expect(single).toMatchObject({ strongestQuarters: ["Q4"], strongestQuartersTied: false });
+  });
+  it("a current stored AI permalink still shows the cached latency proof line", async () => {
+    enableFakeGateway();
+    await handleNarrate(post("/api/narrate", { presetId: "indie-maker" }), "24.0.0.1", { store: pgStore(), chat: presetAi("indie-maker", "Maker") });
+    delete process.env.OPENAI_API_KEY;
+    const p = (await (await handleStory(get("/api/story?slug=mina-2026"), { store: pgStore() })).json()) as StoryPayload;
+    expect(p.hood.ai).toMatchObject({ outcome: "cache-hit", originalLatencyMs: 2007 });
+    expect(typeof p.hood.ai?.cacheLatencyMs).toBe("number");
+    expect(p.narrative.captions[1]).toContain("tied");
+  });
+  it("stale pre-v2 AI captions (no tie handling) are replaced from the new cache entry", async () => {
+    enableFakeGateway();
+    await handleNarrate(post("/api/narrate", { presetId: "indie-maker" }), "24.0.0.2", { store: pgStore(), chat: presetAi("indie-maker", "Maker") });
+    delete process.env.OPENAI_API_KEY;
+    const stale = JSON.stringify({ headline: "Old headline for Mina", captions: ["a b c d e f g h", "October peaked at 8 releases, and Q2 carried 29.8% of the year.", "a b c d e f g h", "a b c d e f g h", "a b c d e f g h"], source: "ai-cache", model: "gpt-5.4-nano", validated: true });
+    await pg.query("UPDATE yearmarks SET captions_json = $1::jsonb WHERE slug = 'mina-2026'", [stale]);
+    const p = (await (await handleStory(get("/api/story?slug=mina-2026"), { store: pgStore() })).json()) as StoryPayload;
+    expect(p.narrative.captions[1]).toContain("tied");
+    expect(p.narrative.captions[1]).not.toMatch(/Q2 carried/);
+    expect(p.hood.ai?.detail).toBe("Hydrated from ai_cache · numbers validated ✓");
+    const row = (await rowSql("mina-2026")).rows[0];
+    expect(row).toMatchObject({ s: "ai-cache", v: "2" });
+    expect(row.cap).toContain("tied");
+  });
+  it("stale tie copy with no cache entry falls back to live tie-aware deterministic copy", async () => {
+    const mem = await seededMemStore(await buildSeedRecords());
+    const row = mem.data.rows.find((r) => r.slug === "mina-2026")!;
+    row.captionsJson = JSON.stringify({ headline: "Old", captions: ["a b c d e f g h", "Q2 was strongest", "a b c d e f g h", "a b c d e f g h", "a b c d e f g h"], source: "ai-cache", model: "gpt-5.4-nano", validated: true });
+    const p = (await (await handleStory(get("/api/story?slug=mina-2026"), { store: mem.session() })).json()) as StoryPayload;
+    expect(p.narrative.source).toBe("deterministic");
+    expect(p.narrative.captions[1]).toContain("Q2 and Q4 tied as the strongest quarters");
+    expect(p.hood.ai?.outcome).toBe("fallback");
+  });
+  it("the frozen 0002 seed keeps its legacy bytes; new publishes carry the caption version", async () => {
+    const seed = (await buildSeedRecords())[0];
+    expect(JSON.parse(seed.captionsJson).v).toBeUndefined();
+    const story = custom("Versioned", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const res = await (await handlePublish(post("/api/publish", { story }), "25.0.0.1", { store: pgStore() })).json();
+    const row = (await rowSql(res.slug)).rows[0];
+    expect(row.v).toBe("2");
   });
 });

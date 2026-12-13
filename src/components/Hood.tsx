@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import type { Hood, QueryLog } from "../lib/types.ts";
 import { latencyLabel } from "../lib/latency.ts";
 
@@ -12,6 +12,11 @@ export function groupQueries(logs: QueryLog[]): Group[] {
     else out.push({ label: l.label, sql: l.sql, count: 1, rows: l.rows, ms: l.ms, error: l.error });
   }
   return out;
+}
+
+/** Browsers may break after a hyphen; keep tokens like '~this-story' whole so SQL only wraps at spaces. */
+export function noHyphenBreaks(sql: string): ReactNode[] {
+  return sql.split(/(\S*-\S*)/).map((part, i) => (i % 2 === 1 ? <span key={i} className="nobr">{part}</span> : part));
 }
 
 export function UnderTheHood({ hood, queries, busy }: { hood: Hood | null; queries: QueryLog[]; busy: boolean }) {
@@ -55,7 +60,7 @@ export function UnderTheHood({ hood, queries, busy }: { hood: Hood | null; queri
           {groups.map((g, i) => (
             <li key={i} className={g.error ? "q err" : "q"}>
               <div className="q-head"><span>{g.label}</span><span className="q-meta">{g.count > 1 ? "×" + g.count + " · " : ""}{g.rows} {g.rows === 1 ? "row" : "rows"}{pg ? " · " + g.ms + " ms" : ""}</span></div>
-              <pre>{g.sql}</pre>
+              <pre>{noHyphenBreaks(g.sql)}</pre>
               {g.error && <p className="q-error">{g.error}</p>}
             </li>
           ))}

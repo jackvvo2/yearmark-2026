@@ -59,26 +59,38 @@ export function SeasonCompare({ story, season }: { story: StoryInput; season: Se
   );
 }
 
+/** Month-over-month change. Rises grow up from a zero line, dips hang below it (the line sits at the bottom when nothing ever fell). */
 export function LagStrip({ lag, unit }: { lag: LagPoint[]; unit: string }) {
   const deltas = lag.map((p) => p.delta ?? 0);
   const max = Math.max(1, ...deltas.map(Math.abs));
   const best = deltas.indexOf(Math.max(...deltas));
+  const hasDip = deltas.some((d) => d < 0);
+  const zero = hasDip ? 50 : 100; // % from the top of the plot where the zero line sits
+  const span = hasDip ? 50 : 100;
   return (
-    <div className="lag" aria-label={"Month-over-month change in " + unit}>
-      {lag.slice(1).map((p) => (
-        <span key={p.month} className={"lag-cell" + (p.month - 1 === best ? " best" : "") + ((p.delta ?? 0) < 0 ? " down" : "")} title={monthName(p.month) + ": " + ((p.delta ?? 0) >= 0 ? "+" : "") + formatNum(p.delta ?? 0)}>
-          <span className="lag-bar" style={{ height: Math.max(4, (Math.abs(p.delta ?? 0) / max) * 100) + "%" }} />
-          <span className="lag-m">{MONTHS_SHORT[p.month - 1][0]}</span>
-        </span>
-      ))}
-    </div>
+    <figure className="lag-fig">
+      <div className="lag" role="img" aria-label={"Month-over-month change in " + unit + ", rises above the zero line and dips below it"}>
+        <span className="lag-zero" style={{ top: zero + "%" }} aria-hidden="true" />
+        {lag.slice(1).map((p) => {
+          const d = p.delta ?? 0;
+          const h = Math.max(d === 0 ? 0 : 3, (Math.abs(d) / max) * span);
+          return (
+            <span key={p.month} className={"lag-cell" + (p.month - 1 === best ? " best" : "") + (d < 0 ? " down" : "")} title={monthName(p.month) + ": " + (d >= 0 ? "+" : "") + formatNum(d)}>
+              <span className="lag-bar" style={d < 0 ? { top: zero + "%", height: h + "%" } : { bottom: 100 - zero + "%", height: h + "%" }} />
+              <span className="lag-m" style={{ top: "calc(100% + 3px)" }}>{MONTHS_SHORT[p.month - 1][0]}</span>
+            </span>
+          );
+        })}
+      </div>
+      <figcaption>change vs prior month · line = zero{hasDip ? " · dips hang below it" : ""}</figcaption>
+    </figure>
   );
 }
 
-export function Ring({ pct, label = "percentile" }: { pct: number; label?: string }) {
+export function Ring({ pct, label = "steadiness" }: { pct: number; label?: string }) {
   const r = 52, c = 2 * Math.PI * r;
   return (
-    <svg className="ring" viewBox="0 0 128 128" role="img" aria-label={"Out-totaled " + pct + " percent of the archive"}>
+    <svg className="ring" viewBox="0 0 128 128" role="img" aria-label={"Steadiness " + pct + " percent: the average month as a share of the peak month"}>
       <circle cx="64" cy="64" r={r} className="ring-bg" />
       <circle cx="64" cy="64" r={r} className="ring-fg" strokeDasharray={c} strokeDashoffset={c * (1 - pct / 100)} transform="rotate(-90 64 64)" />
       <text x="64" y="62" textAnchor="middle" className="ring-num">{pct}%</text>

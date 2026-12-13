@@ -52,7 +52,7 @@ export async function allow(store: Store, ip: string, scope: string, limit: numb
 
 export interface AiResult<T> { ok: boolean; value?: T; status: AiStatus }
 
-export const cacheKey = (system: string, input: unknown) => sha256("narrate:v1:" + MODEL + ":" + system + ":" + JSON.stringify(input));
+export const cacheKey = (system: string, input: unknown) => sha256("narrate:v2:" + MODEL + ":" + system + ":" + JSON.stringify(input));
 
 /** Read-only ai_cache lookup (no gateway call). Returns the validated value + the measured lookup time, or null. */
 export async function cacheLookup<T>(opts: {

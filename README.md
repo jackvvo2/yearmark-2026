@@ -10,7 +10,7 @@ Pick one of three fictional 2026 years (an indie maker, a neighborhood bookstore
 | 01 · The Headline | 2026 total, active months, monthly rhythm | story months |
 | 02 · Peak & Rhythm | peak month, Q1–Q4 split, your seasonality vs. the community | Postgres GROUP BY month_num |
 | 03 · Streak & Turning Point | longest active streak, biggest month-over-month jump, milestone | Postgres LAG(value) OVER (PARTITION BY yearmark_id ORDER BY month_num) |
-| 04 · Community Standing | total-output percentile, finish-strength percentile, streak tier | Postgres PERCENT_RANK() / DENSE_RANK() over every saved 2026 story |
+| 04 · Community Standing | steadiness ring (average month ÷ peak month), steadiness rank, finish-strength share + rank, streak tier, and the story's own total in its own unit | Postgres PERCENT_RANK() / DENSE_RANK() over unit-free metrics only (raw totals are never ranked across units) |
 | 05 · 2026 Archetype & Share | AI-written archetype + tagline, **Publish & Share** → permanent /s/<slug> | Netlify AI Gateway (gpt-5.4-nano) + Postgres |
 
 There's no login wall. Every preset person and place is fictional.

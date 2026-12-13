@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ArchiveItem, Hood, PresetId, QueryLog, StoryInput, StoryPayload } from "./lib/types.ts";
 import { PRESETS, PRESET_IDS, presetStory } from "./lib/presets.ts";
 import { MONTHS, MONTHS_SHORT, formatNum, monthName } from "./lib/months.ts";
 import { LIMITS, monthsToText, normalizeStoryInput, parseCustomText } from "./lib/parse.ts";
 import { api } from "./client/api.ts";
 import { LagStrip, MonthBars, QuarterBars, Ring, SeasonCompare } from "./components/Charts.tsx";
+import { strongestQuarterNote, strongestQuarters } from "./lib/stats.ts";
+import { whoLine } from "./lib/labels.ts";
 import { UnderTheHood } from "./components/Hood.tsx";
 
 type Tab = PresetId | "custom";
@@ -124,14 +126,14 @@ export default function App() {
 
       {permalink && payload?.slug === permalink && (
         <div className="permabar" role="status">
-          <span><b>Permanent story</b> · /s/{permalink} · published {new Date(payload.publishedAt ?? Date.now()).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
-          <button className="btn ghost" onClick={() => { setTab("custom"); leavePermalink(); setPublished(null); }}>Make your own 2026</button>
+          <span className="perma-text"><b>Permanent story</b><span className="perma-slug"> · /s/{permalink}</span> · published {new Date(payload.publishedAt ?? Date.now()).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
+          <button className="btn ghost sm" onClick={() => { setTab("custom"); leavePermalink(); setPublished(null); }}>Make your own 2026</button>
         </div>
       )}
 
       <main className="layout">
         <div className="main-col">
-          <Studio tab={permalink ? null : tab} onPick={pick} custom={custom} setCustom={setCustom} onBuildCustom={(s) => { leavePermalink(); void build({ story: s }); }} busy={busy} />
+          {!permalink && <Studio tab={tab} onPick={pick} custom={custom} setCustom={setCustom} onBuildCustom={(s) => { leavePermalink(); void build({ story: s }); }} busy={busy} />}
           {error && <p className="error" role="alert">{error}</p>}
           {payload ? (
             <Deck payload={payload} card={card} setCard={setCard} narrating={narrating} busy={busy}
@@ -140,9 +142,7 @@ export default function App() {
             <div className="deck skeleton" aria-busy="true"><p>Building your 2026…</p></div>
           )}
         </div>
-        <aside className="side-col">
-          <UnderTheHood hood={hood} queries={queries} busy={busy || narrating} />
-        </aside>
+        <SideCol><UnderTheHood hood={hood} queries={queries} busy={busy || narrating} /></SideCol>
       </main>
 
       <Archive items={archive.items} total={archive.total} current={payload?.slug ?? null} onOpen={(slug) => { window.history.pushState({}, "", "/s/" + slug); setPermalink(slug); void openPermalink(slug); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
@@ -153,6 +153,25 @@ export default function App() {
       </footer>
     </div>
   );
+}
+
+/** Sticky Under the Hood column: on desktop it scrolls inside itself, so show a fade while more SQL is below. */
+function SideCol({ children }: { children: ReactNode }) {
+  const ref = useRef<HTMLElement | null>(null);
+  const [more, setMore] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const check = () => setMore(el.scrollHeight - el.clientHeight - el.scrollTop > 8);
+    check();
+    el.addEventListener("scroll", check, { passive: true });
+    const ro = new ResizeObserver(check);
+    ro.observe(el);
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
+    window.addEventListener("resize", check);
+    return () => { el.removeEventListener("scroll", check); ro.disconnect(); window.removeEventListener("resize", check); };
+  }, []);
+  return <aside className={"side-col" + (more ? " more" : "")} ref={ref} data-more={more ? "true" : "false"}>{children}</aside>;
 }
 
 function Studio({ tab, onPick, custom, setCustom, onBuildCustom, busy }: {
@@ -243,7 +262,6 @@ function Deck({ payload, card, setCard, narrating, busy, published, publishing, 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [go]);
-  const maxQ = stats.quarterShares.indexOf(Math.max(...stats.quarterShares));
   const spotlightMonth = stats.turningPointMonth ?? stats.peakMonth;
   const spotlight = story.months[spotlightMonth - 1]?.milestone || story.months[stats.peakMonth - 1]?.milestone || "";
   const aiLabel = nar.source === "deterministic" ? "Deterministic copy · grounded ✓" : "AI · validated ✓";
@@ -257,12 +275,12 @@ function Deck({ payload, card, setCard, narrating, busy, published, publishing, 
     <section className={"deck" + (busy ? " dim" : "")} aria-roledescription="carousel" aria-label={story.alias + " 2026 story"}>
       <div className="progress" role="tablist" aria-label="Story cards">
         {CARD_TITLES.map((t, i) => (
-          <button key={t} role="tab" aria-selected={card === i} aria-label={String(i + 1).padStart(2, "0") + " " + t} className={"seg" + (i <= card ? " done" : "")} onClick={() => setCard(i)}><span /></button>
+          <button key={t} role="tab" aria-selected={card === i} aria-label={"Card " + (i + 1) + " of 5: " + t} title={t} className={"seg" + (i <= card ? " done" : "")} onClick={() => setCard(i)}><span /></button>
         ))}
       </div>
       <div className="deck-meta">
         <span className="eyebrow">{story.category} · {story.unit}</span>
-        <span className="who">{story.alias} — {story.title}</span>
+        <span className="who">{whoLine(story.alias, story.title)}</span>
       </div>
       <article className="card" data-card={card + 1}
         onPointerDown={(e) => { start.current = e.clientX; }}
@@ -280,7 +298,7 @@ function Deck({ payload, card, setCard, narrating, busy, published, publishing, 
             <div className="callout"><span className="big">{monthName(stats.peakMonth)}</span><span>peak month · {formatNum(stats.peakValue)} {story.unit}</span></div>
             <QuarterBars shares={stats.quarterShares} quarters={stats.quarters} unit={story.unit} />
             <SeasonCompare story={story} season={payload.seasonality} />
-            <p className="note">Q{maxQ + 1} was the strongest quarter.</p>
+            <p className="note" data-testid="quarter-note">{strongestQuarterNote(stats)}{strongestQuarters(stats.quarters).length > 1 ? " (" + stats.quarterShares[strongestQuarters(stats.quarters)[0] - 1] + "% each)" : ""}.</p>
           </div>
         )}
         {card === 2 && (
@@ -296,17 +314,24 @@ function Deck({ payload, card, setCard, narrating, busy, published, publishing, 
         )}
         {card === 3 && (
           <div className="c-body standing">
-            <Ring pct={standing.percentile} label="total output" />
+            <Ring pct={standing.steadiness} label="steadiness" />
             <div className="stand-facts">
-              <div className="stat"><b>{standing.finishPercentile}%</b><span>finish-strength percentile (Jul–Dec share)</span></div>
+              <div className="stat"><b>#{standing.steadinessRank}</b><span>steadiness rank of {standing.poolSize} stories (avg month ÷ peak month)</span></div>
+              <div className="stat"><b>{standing.finishShare}%</b><span>of the year landed Jul–Dec · finish rank #{standing.finishRank} of {standing.poolSize}</span></div>
               <div className="stat"><b>#{standing.streakRank}</b><span>streak tier of {standing.poolSize} stories</span></div>
-              <p className="sql-note"><code>PERCENT_RANK() OVER (ORDER BY total_value)</code>, <code>PERCENT_RANK() OVER (ORDER BY finish_share)</code> and <code>DENSE_RANK() OVER (ORDER BY longest_streak DESC)</code> across the live archive.</p>
+              <div className="stat total"><b>{formatNum(stats.total)}</b><span>{story.unit} in 2026 · shown in its own unit, never ranked against other units</span></div>
+              <p className="sql-note">Ranks use unit-free metrics only: <code>PERCENT_RANK() OVER (ORDER BY steadiness)</code>, <code>PERCENT_RANK() OVER (ORDER BY finish_share)</code> and <code>DENSE_RANK() OVER (ORDER BY longest_streak DESC)</code> across the live archive.</p>
             </div>
           </div>
         )}
         {card === 4 && (
           <div className="c-body share">
             <div className="badge"><span className="badge-k">2026 archetype</span><span className="badge-t">{nar.archetypeTitle}</span><span className="badge-s">{nar.archetypeTagline}</span></div>
+            <div className="mini-stats">
+              <div><b>{formatNum(stats.total)}</b><span>{story.unit}</span></div>
+              <div><b>{monthName(stats.peakMonth)}</b><span>peak month</span></div>
+              <div><b>{stats.longestStreak}</b><span>month streak</span></div>
+            </div>
             <span className={"pill " + (nar.source === "deterministic" ? "pill-ivory" : "pill-ok")} data-testid="validated-pill">{narrating ? "writing captions…" : aiLabel}</span>
             <div className="share-box">
               {!published && <button className="btn gold" onClick={onPublish} disabled={publishing || busy} data-testid="publish">{publishing ? "Publishing…" : "Publish & Share"}</button>}
@@ -323,7 +348,7 @@ function Deck({ payload, card, setCard, narrating, busy, published, publishing, 
       </article>
       <div className="deck-nav">
         <button className="btn ghost" onClick={() => go(-1)} disabled={card === 0} aria-label="Previous card">← Prev</button>
-        <span className="count-label">{card + 1} / 5<span className="hint"> · swipe or use ← →</span></span>
+        <span className="count-label" data-testid="count">{card + 1} / 5<span className="hint"> · swipe or use ← →</span></span>
         <button className="btn ghost" onClick={() => go(1)} disabled={card === 4} aria-label="Next card">Next →</button>
       </div>
     </section>

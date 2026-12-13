@@ -16,7 +16,7 @@ export async function buildSeedRecords(): Promise<PublishRecord[]> {
   for (const id of PRESET_IDS) {
     const story = presetStory(id);
     const stats = computeStats(story.months);
-    const narrative = deterministicNarrative(story, stats, { percentRank: 0, percentile: 0, streakRank: 1, poolSize: 1, finishPercentile: 0 });
+    const narrative = deterministicNarrative(story, stats, { steadiness: 0, steadinessPercentile: 0, steadinessRank: 1, finishShare: 0, finishPercentile: 0, finishRank: 1, streakRank: 1, poolSize: 1 }, { legacyQuarterCopy: true }); // 0002 is already applied in production, so its bytes stay frozen; permalinks serve tie-aware copy at read time
     const slug = PRESETS[id].seedSlug;
     out.push({ ...toPublishRecord(story, stats, narrative, slug, await contentHash(story), true), createdAt: SEED_CREATED_AT[slug] });
   }

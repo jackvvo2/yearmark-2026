@@ -4,11 +4,11 @@
  * same contract in memory and logs the same SQL text, labelled local-preview.
  */
 import type { ArchiveItem, Hood, LagPoint, MonthEntry, QueryLog, SeasonPoint, Standing, StoryInput, StoryPresetId } from "../lib/types.ts";
-import { finishShare, lagDeltas, makeSlug } from "../lib/stats.ts";
+import { finishShare, lagDeltas, makeSlug, steadyShare } from "../lib/stats.ts";
 import { Queries } from "./queries.ts";
 import { previewSql, type SqlQuery } from "./sql.ts";
 import { errCode, n, nOrNull, type Q } from "./db.ts";
-import type { PublishRecord, StoredCaptions } from "./records.ts";
+import { captionsNeedUpgrade, type PublishRecord, type StoredCaptions } from "./records.ts";
 
 export interface StoredStory {
   id: number;
@@ -27,7 +27,7 @@ export interface Store {
   readonly mode: Hood["mode"];
   readonly logs: QueryLog[];
   lagDraft(values: number[]): Promise<LagPoint[]>;
-  standing(total: number, streak: number, finish: number, excludeSlug: string): Promise<Standing>;
+  standing(steady: number, streak: number, finish: number, excludeSlug: string): Promise<Standing>;
   seasonality(): Promise<SeasonPoint[]>;
   counts(): Promise<Hood["counts"]>;
   archive(limit: number): Promise<{ items: ArchiveItem[]; total: number }>;
@@ -42,7 +42,10 @@ export interface Store {
 
 const iso = (v: unknown) => new Date(String(v)).toISOString();
 const parseJson = <T>(v: unknown): T => (typeof v === "string" ? JSON.parse(v) : v) as T;
-const toStanding = (pr: number, sr: number, size: number, fr: number): Standing => ({ percentRank: pr, percentile: Math.round(pr * 100), streakRank: sr, poolSize: size, finishPercentile: Math.round(fr * 100) });
+const toStanding = (steady: number, pr: number, steadyTier: number, sr: number, size: number, finish: number, fr: number, finishTier: number): Standing => ({
+  steadiness: Math.round(steady * 100), steadinessPercentile: Math.round(pr * 100), steadinessRank: steadyTier,
+  finishShare: Math.round(finish * 100), finishPercentile: Math.round(fr * 100), finishRank: finishTier, streakRank: sr, poolSize: size,
+});
 
 /* ----------------------------- Postgres ----------------------------- */
 
@@ -57,9 +60,9 @@ export class PgStore implements Store {
     return rows.map((r) => ({ month: n(r.month_num), value: n(r.value), delta: nOrNull(r.delta) }));
   }
 
-  async standing(total: number, streak: number, finish: number, excludeSlug: string) {
-    const r = (await this.q.run("Community standing · PERCENT_RANK() + DENSE_RANK()", Queries.standing(total, streak, finish, excludeSlug)))[0];
-    return toStanding(n(r?.pct_rank ?? 0), n(r?.streak_rank ?? 1), n(r?.pool_size ?? 1), n(r?.finish_rank ?? 0));
+  async standing(steady: number, streak: number, finish: number, excludeSlug: string) {
+    const r = (await this.q.run("Community standing · PERCENT_RANK() + DENSE_RANK()", Queries.standing(steady, streak, finish, excludeSlug)))[0];
+    return toStanding(steady, n(r?.steady_rank ?? 0), n(r?.steady_tier ?? 1), n(r?.streak_rank ?? 1), n(r?.pool_size ?? 1), finish, n(r?.finish_rank ?? 0), n(r?.finish_tier ?? 1));
   }
 
   async seasonality() {
@@ -162,14 +165,15 @@ export class MemStore implements Store {
     return this.log("Turning point · LAG() over this story", Queries.draftLag(values), lagDeltas(values));
   }
 
-  async standing(total: number, streak: number, finish: number, excludeSlug: string) {
-    const pool = this.data.rows.filter((r) => r.slug !== excludeSlug).map((r) => ({ t: r.total, s: r.longestStreak, f: finishShare(r.values) }));
-    pool.push({ t: total, s: streak, f: finish });
+  async standing(steady: number, streak: number, finish: number, excludeSlug: string) {
+    const pool = this.data.rows.filter((r) => r.slug !== excludeSlug).map((r) => ({ t: steadyShare(r.values), s: r.longestStreak, f: finishShare(r.values) }));
+    pool.push({ t: steady, s: streak, f: finish });
     const size = pool.length;
     const pr = (k: "t" | "f", v: number) => (size > 1 ? pool.filter((p) => p[k] < v - 1e-12).length / (size - 1) : 0);
     const dense = 1 + new Set(pool.filter((p) => p.s > streak).map((p) => p.s)).size;
-    const st = toStanding(pr("t", total), dense, size, pr("f", finish));
-    this.log("Community standing · PERCENT_RANK() + DENSE_RANK()", Queries.standing(total, streak, finish, excludeSlug), [st]);
+    const tier = (k: "t" | "f", v: number) => 1 + new Set(pool.filter((p) => p[k] > v + 1e-12).map((p) => Math.round(p[k] * 1e9))).size;
+    const st = toStanding(steady, pr("t", steady), tier("t", steady), dense, size, finish, pr("f", finish), tier("f", finish));
+    this.log("Community standing · PERCENT_RANK() + DENSE_RANK()", Queries.standing(steady, streak, finish, excludeSlug), [st]);
     return st;
   }
 
@@ -238,7 +242,7 @@ export class MemStore implements Store {
 
   async upgradeCaptions(slug: string, captions: StoredCaptions, archetypeTitle: string, archetypeTagline: string) {
     const row = this.data.rows.find((r) => r.slug === slug);
-    const ok = Boolean(row) && (JSON.parse(row!.captionsJson) as StoredCaptions).source === "deterministic";
+    const ok = Boolean(row) && captionsNeedUpgrade(JSON.parse(row!.captionsJson) as StoredCaptions);
     if (ok && row) Object.assign(row, { captionsJson: JSON.stringify(captions), archetypeTitle, archetypeTagline });
     this.log("Hydrate permalink with cached AI copy · UPDATE yearmarks", Queries.upgradeCaptions(slug, JSON.stringify(captions), archetypeTitle, archetypeTagline), ok ? [row] : []);
     return ok;

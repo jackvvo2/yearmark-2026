@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { PRESETS, PRESET_IDS, getPreset, presetStory } from "../src/lib/presets.ts";
 import { MONTHS, formatNum, monthFromToken, monthName } from "../src/lib/months.ts";
 import { monthsToText, normalizeStoryInput, parseCustomText, parseValue, sanitizeText } from "../src/lib/parse.ts";
-import { archetypeFor, computeStats, isValidSlug, lagDeltas, longestStreak, makeSlug, slugify, storyIsPresetUnmodified, turningPoint } from "../src/lib/stats.ts";
+import { archetypeFor, computeStats, isValidSlug, lagDeltas, longestStreak, makeSlug, slugify, steadyShare, storyIsPresetUnmodified, strongestQuarterNote, strongestQuarters, turningPoint } from "../src/lib/stats.ts";
+import { whoLine } from "../src/lib/labels.ts";
 import { collectNumbers, extractNumbers, isGrounded, validateNarrativeNumbers } from "../src/lib/validate.ts";
 import { buildFacts, deterministicNarrative, standingCaption, validateAiNarrative } from "../src/lib/narrative.ts";
 import type { MonthEntry, Standing } from "../src/lib/types.ts";
@@ -10,7 +11,7 @@ import { formatMs, latencyLabel } from "../src/lib/latency.ts";
 import { readFileSync } from "node:fs";
 
 const months = (vals: number[]): MonthEntry[] => vals.map((value) => ({ value, milestone: "" }));
-const STAND: Standing = { percentRank: 0.5, percentile: 50, streakRank: 2, poolSize: 4, finishPercentile: 75 };
+const STAND: Standing = { steadiness: 60, steadinessPercentile: 50, steadinessRank: 2, finishShare: 55, finishPercentile: 75, finishRank: 2, streakRank: 2, poolSize: 4 };
 
 describe("presets", () => {
   it("ships exactly the 3 fictional presets", () => expect(PRESET_IDS).toEqual(["indie-maker", "bookstore", "runner"]));
@@ -259,7 +260,8 @@ describe("deterministic narrative", () => {
   it("standing caption covers the empty-archive case", () => {
     const s = presetStory("runner");
     expect(standingCaption(s, { ...STAND, poolSize: 1 })).toMatch(/first story/);
-    expect(standingCaption(s, STAND)).toContain("out-totaled 50% of the 4 stories in the 2026 archive, finished stronger than 75%");
+    expect(standingCaption(s, STAND)).toContain("average month ran at 60% of the peak month (steadiness #2 of 4 stories in the 2026 archive), 55% of the year landed Jul–Dec (finish strength #2) and the longest streak holds tier #2.");
+    expect(standingCaption(s, STAND)).not.toMatch(/out-totaled/);
   });
 });
 
@@ -284,5 +286,41 @@ describe("Netlify badge clearance", () => {
     expect(css).toMatch(/max-width: 1100px\) \{[^@]*\.deck-nav \{ position: sticky; bottom: var\(--badge-clear\)/);
     expect(css).toMatch(/\.side-col \{[^}]*max-height: calc\(100vh - 140px - var\(--badge-clear\)\)/);
     expect(css).toMatch(/\.shell \{[^}]*padding: 22px 24px calc\(var\(--badge-clear\) \+ 32px\)/);
+  });
+});
+
+describe("quarter ties and unit-free steadiness", () => {
+  it("strongestQuarters returns every tied quarter (1-based) and nothing when the year is empty", () => {
+    expect(strongestQuarters([10, 17, 9, 17])).toEqual([2, 4]);
+    expect(strongestQuarters([1, 2, 3, 9])).toEqual([4]);
+    expect(strongestQuarters([5, 5, 5, 5])).toEqual([1, 2, 3, 4]);
+    expect(strongestQuarters([0, 0, 0, 0])).toEqual([]);
+  });
+  it("strongestQuarterNote is honest on ties", () => {
+    const mina = computeStats(presetStory("indie-maker").months);
+    expect(strongestQuarterNote(mina)).toBe("Q2 and Q4 tied as the strongest quarters");
+    expect(strongestQuarterNote(computeStats(presetStory("bookstore").months))).toBe("Q4 was the strongest quarter");
+    expect(strongestQuarterNote({ quarters: [5, 5, 9, 9] })).toBe("Q3 and Q4 tied as the strongest quarters");
+    expect(strongestQuarterNote({ quarters: [9, 9, 9, 2] })).toBe("Q1, Q2 and Q3 tied as the strongest quarters");
+    expect(strongestQuarterNote({ quarters: [0, 0, 0, 0] })).toBe("No quarter has led the year yet");
+  });
+  it("deterministic copy names the tie, and the legacy wording stays available for the frozen seed", () => {
+    const story = presetStory("indie-maker");
+    const stats = computeStats(story.months);
+    const n = deterministicNarrative(story, stats, STAND);
+    expect(n.captions[1]).toBe("October peaked at 8 releases, and Q2 and Q4 tied as the strongest quarters at 29.8% of the year each.");
+    expect(deterministicNarrative(story, stats, STAND, { legacyQuarterCopy: true }).captions[1]).toBe("October peaked at 8 releases, and Q2 carried 29.8% of the year.");
+    const book = deterministicNarrative(presetStory("bookstore"), computeStats(presetStory("bookstore").months), STAND);
+    expect(book.captions[1]).toMatch(/and Q4 carried \d+(\.\d)?% of the year\.$/);
+  });
+  it("steadyShare divides the average month by the peak month (unit-free, never by another story's total)", () => {
+    expect(steadyShare([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5])).toBe(1);
+    expect(steadyShare([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12])).toBeCloseTo(1 / 12, 10);
+    expect(steadyShare(Array(12).fill(0))).toBe(0);
+    for (const id of PRESET_IDS) expect(steadyShare(presetStory(id).months.map((m) => m.value))).toBeGreaterThan(0.3);
+  });
+  it("whoLine collapses a title that only repeats the alias", () => {
+    expect(whoLine("Cedar & Page Books", "Cedar & Page Books · 2026")).toBe("Cedar & Page Books · 2026");
+    expect(whoLine("Mina Chen", "Solo Dev Shipping 2026")).toBe("Mina Chen — Solo Dev Shipping 2026");
   });
 });
