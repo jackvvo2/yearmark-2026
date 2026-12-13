@@ -281,7 +281,7 @@ describe("Netlify badge clearance", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   it("reserves >= 96px above the bottom-right 192x64 badge for the deck nav, sticky hood and page", () => {
     expect(css).toMatch(/--badge-clear: 96px/);
-    expect(css).toMatch(/\.deck-nav \{[^}]*position: sticky; bottom: var\(--badge-clear\)/);
+    expect(css).toMatch(/max-width: 1100px\) \{[^@]*\.deck-nav \{ position: sticky; bottom: var\(--badge-clear\)/);
     expect(css).toMatch(/\.side-col \{[^}]*max-height: calc\(100vh - 140px - var\(--badge-clear\)\)/);
     expect(css).toMatch(/\.shell \{[^}]*padding: 22px 24px calc\(var\(--badge-clear\) \+ 32px\)/);
   });
