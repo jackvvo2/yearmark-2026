@@ -227,6 +227,16 @@ input:focus, textarea:focus { outline: 2px solid var(--gold); outline-offset: 1p
 .hood > summary::-webkit-details-marker { display: none; }
 .hood > summary::after { content: "▾"; color: var(--muted); margin-left: auto; }
 .hood:not([open]) > summary::after { content: "▸"; }
+@media (max-width: 1100px) {
+  /* Single column: keep everything on the left of the summary row (caret first) so the bottom-right Netlify badge never sits on its title, pill or caret. */
+  .hood > summary { justify-content: flex-start; gap: 8px 10px; }
+  .hood > summary::after { order: -1; margin-left: 0; }
+}
+@media (max-width: 640px) {
+  .hood > summary { flex-wrap: wrap; }
+  .hood-title { flex: 1 0 calc(100% - 28px); }
+  .hood > summary .pill { margin-left: 22px; }
+}
 .hood-title { font-family: var(--serif); font-size: 20px; }
 .hood-body { padding: 4px 16px 16px; }
 .hood-body h3 { font-size: 11px; letter-spacing: .12em; text-transform: uppercase; color: var(--gold); margin: 16px 0 8px; font-weight: 600; }
